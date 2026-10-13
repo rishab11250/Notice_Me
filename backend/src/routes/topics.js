@@ -368,7 +368,7 @@ export function createTopicsRouter(database = getDb) {
         alertService.sendAlertConfirmationEmail(topic).catch((err) => {
           console.warn(`[Alert] Confirmation email failed for topic "${topic.name}":`, err.message);
           if (err.message?.includes('timeout') || err.code === 'ETIMEDOUT') {
-            console.warn(`[Alert Diagnostic] SMTP connection timed out (${process.env.SMTP_HOST}:${process.env.SMTP_PORT}). Check if port 465 (SSL) is needed, verify credentials, or test with scripts/test-smtp.js.`);
+            console.warn(`[Alert Diagnostic] SMTP connection timed out (${process.env.SMTP_HOST}:${process.env.SMTP_PORT}). Note: Render free tier blocks outbound ports 25, 465, and 587. For Brevo, set SMTP_PORT=2525 in Render environment variables, or supply BREVO_API_KEY for direct HTTPS delivery.`);
           }
         });
       }
@@ -477,7 +477,7 @@ export function createTopicsRouter(database = getDb) {
         .catch((err) => {
           console.warn(`[Alert] Confirmation email failed for topic "${topic.name}":`, err.message);
           if (err.message?.includes('timeout') || err.code === 'ETIMEDOUT') {
-            console.warn(`[Alert Diagnostic] SMTP connection timed out (${process.env.SMTP_HOST}:${process.env.SMTP_PORT}). Check if port 465 (SSL) is needed, verify credentials, or test with scripts/test-smtp.js.`);
+            console.warn(`[Alert Diagnostic] SMTP connection timed out (${process.env.SMTP_HOST}:${process.env.SMTP_PORT}). Note: Render free tier blocks outbound ports 25, 465, and 587. For Brevo, set SMTP_PORT=2525 in Render environment variables, or supply BREVO_API_KEY for direct HTTPS delivery.`);
           }
         });
     }

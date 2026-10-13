@@ -158,6 +158,41 @@ test('sendMailWithFailover automatically fails over from port 587 to port 465 on
   assert.deepEqual(attempts, [587, 465], 'Should first attempt configured port 587 then failover to port 465');
 });
 
+test('sendMailWithFailover automatically fails over to port 2525 when 587 and 465 both timeout on cloud firewalls', async () => {
+  const { sendMailWithFailover } = await import('../backend/src/services/alertService.js');
+
+  const attempts = [];
+  const mockCreateTransport = (opts) => {
+    attempts.push(opts.port);
+    return {
+      sendMail: async (mail) => {
+        if (opts.port === 587 || opts.port === 465) {
+          const timeoutErr = new Error('Connection timeout');
+          timeoutErr.code = 'ETIMEDOUT';
+          throw timeoutErr;
+        }
+        return { accepted: [mail.to], messageId: 'msg-2525' };
+      },
+    };
+  };
+
+  const testEnv = {
+    SMTP_HOST: 'smtp-relay.brevo.com',
+    SMTP_PORT: '587',
+    SMTP_USER: 'test@example.com',
+    SMTP_PASS: 'secret',
+    ALERT_FROM: 'Notice Me <test@example.com>',
+  };
+
+  const res = await sendMailWithFailover(
+    { to: 'recipient@example.com', text: 'Test alert' },
+    { env: testEnv, createTransport: mockCreateTransport }
+  );
+
+  assert.equal(res.messageId, 'msg-2525');
+  assert.deepEqual(attempts, [587, 465, 2525], 'Should failover across 587 -> 465 -> 2525');
+});
+
 test('safeParseJson correctly repairs truncated nested array-of-objects JSON', async () => {
   const { safeParseJson } = await import('../scripts/gemini-client.js');
 

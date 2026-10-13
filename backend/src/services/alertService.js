@@ -5,6 +5,11 @@ import { classifyImpact } from '../../../scripts/diff-engine.js';
 const SMTP_NAMES = ['SMTP_HOST', 'SMTP_PORT', 'SMTP_USER', 'SMTP_PASS', 'ALERT_FROM'];
 
 export function isAlertConfigured(env = process.env) {
+  if (typeof env.ALERT_FROM === 'string' && env.ALERT_FROM.trim()) {
+    if (typeof env.BREVO_API_KEY === 'string' && env.BREVO_API_KEY.trim()) return true;
+    if (typeof env.RESEND_API_KEY === 'string' && env.RESEND_API_KEY.trim()) return true;
+    if (typeof env.SMTP_PASS === 'string' && env.SMTP_PASS.startsWith('xkeysib-')) return true;
+  }
   return SMTP_NAMES.every((name) => typeof env[name] === 'string' && env[name].trim());
 }
 function cleanExplanation(text) {
@@ -55,7 +60,7 @@ export function getTransportOptions(env = process.env, overridePort = null) {
     host: env.SMTP_HOST,
     port,
     secure: isSecure,
-    requireTLS: !isSecure,
+    requireTLS: !isSecure && [587, 2525].includes(port),
     auth: { user: env.SMTP_USER, pass: env.SMTP_PASS },
     family: Number(env.SMTP_FAMILY || 4),
     connectionTimeout: Number(env.SMTP_CONNECTION_TIMEOUT || 15000),
@@ -111,53 +116,166 @@ export function createMailTransport(env = process.env, createTransport = nodemai
   return createTransport(getTransportOptions(env, overridePort));
 }
 
-export async function sendMailWithFailover(mailOptions, { env = process.env, createTransport = nodemailer.createTransport } = {}) {
-  const primaryPort = Number(env.SMTP_PORT || 587);
-  const primaryTransport = createMailTransport(env, createTransport, primaryPort);
+export async function sendViaBrevoApi(mailOptions, apiKey, env = process.env) {
+  const fromMatch = (mailOptions.from || env.ALERT_FROM || '').match(/^(?:(.*?)<)?([^<>]+)>?$/);
+  const senderName = fromMatch?.[1]?.trim() || 'Notice Me';
+  const senderEmail = fromMatch?.[2]?.trim() || (mailOptions.from || env.ALERT_FROM);
 
-  try {
-    return await primaryTransport.sendMail(mailOptions);
-  } catch (err) {
-    const isTimeoutOrConnError = /timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ESOCKETTIMEDOUT|greeting|closed|network/i.test(err.message || '') ||
-      ['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'ESOCKETTIMEDOUT'].includes(err.code);
+  const payload = {
+    sender: { name: senderName, email: senderEmail },
+    to: [{ email: mailOptions.to }],
+    subject: mailOptions.subject,
+    htmlContent: mailOptions.html || `<p>${mailOptions.text || ''}</p>`,
+    textContent: mailOptions.text || '',
+  };
 
-    if (isTimeoutOrConnError) {
-      const alternatePort = primaryPort === 465 ? 587 : 465;
-      console.warn(`[Alert] SMTP delivery on port ${primaryPort} failed (${err.message}). Attempting automatic failover via port ${alternatePort}...`);
-      try {
-        const fallbackTransport = createMailTransport(env, createTransport, alternatePort);
-        return await fallbackTransport.sendMail(mailOptions);
-      } catch (fallbackErr) {
-        console.error(`[Alert] SMTP failover on port ${alternatePort} also failed:`, fallbackErr.message);
-        throw fallbackErr;
-      }
-    }
-    throw err;
+  const response = await fetch('https://api.brevo.com/v3/smtp/email', {
+    method: 'POST',
+    headers: {
+      'accept': 'application/json',
+      'api-key': apiKey,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(15000),
+  });
+
+  if (!response.ok) {
+    const errBody = await response.json().catch(() => ({}));
+    throw new Error(errBody.message || `Brevo API HTTP ${response.status}`);
   }
+
+  const data = await response.json().catch(() => ({}));
+  return { messageId: data.messageId || 'brevo-api-delivered', accepted: [mailOptions.to] };
+}
+
+export async function sendViaResendApi(mailOptions, apiKey, env = process.env) {
+  const from = mailOptions.from || env.ALERT_FROM || 'onboarding@resend.dev';
+  const payload = {
+    from,
+    to: [mailOptions.to],
+    subject: mailOptions.subject,
+    html: mailOptions.html || `<p>${mailOptions.text || ''}</p>`,
+    text: mailOptions.text || '',
+  };
+
+  const response = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(15000),
+  });
+
+  if (!response.ok) {
+    const errBody = await response.json().catch(() => ({}));
+    throw new Error(errBody.message || `Resend API HTTP ${response.status}`);
+  }
+
+  const data = await response.json().catch(() => ({}));
+  return { messageId: data.id || 'resend-api-delivered', accepted: [mailOptions.to] };
+}
+
+export async function sendMailWithFailover(mailOptions, { env = process.env, createTransport = nodemailer.createTransport } = {}) {
+  // 1. Direct HTTP API path if BREVO_API_KEY, RESEND_API_KEY, or Brevo API key in SMTP_PASS
+  const brevoApiKey = env.BREVO_API_KEY || (typeof env.SMTP_PASS === 'string' && env.SMTP_PASS.startsWith('xkeysib-') ? env.SMTP_PASS : null);
+  if (brevoApiKey && (!env.SMTP_HOST || env.SMTP_HOST.includes('brevo'))) {
+    try {
+      console.log('[Alert] Delivering email via Brevo REST API (HTTPS port 443)...');
+      return await sendViaBrevoApi(mailOptions, brevoApiKey, env);
+    } catch (apiErr) {
+      console.warn(`[Alert] Brevo REST API delivery failed (${apiErr.message}). Falling back to SMTP...`);
+    }
+  }
+
+  if (env.RESEND_API_KEY) {
+    try {
+      console.log('[Alert] Delivering email via Resend REST API (HTTPS port 443)...');
+      return await sendViaResendApi(mailOptions, env.RESEND_API_KEY, env);
+    } catch (apiErr) {
+      console.warn(`[Alert] Resend REST API delivery failed (${apiErr.message}). Falling back to SMTP...`);
+    }
+  }
+
+  // 2. Multi-port SMTP failover chain:
+  // Render and other cloud providers block outbound ports 25, 465, and 587 on free tiers.
+  // Port 2525 is supported by Brevo/SendGrid/Mailgun and is NOT blocked by Render.
+  const primaryPort = Number(env.SMTP_PORT || 587);
+  const candidatePorts = [primaryPort, primaryPort === 465 ? 587 : 465, 2525].filter((p, idx, arr) => arr.indexOf(p) === idx);
+
+  let lastError = null;
+  for (let i = 0; i < candidatePorts.length; i++) {
+    const port = candidatePorts[i];
+    try {
+      const transport = createMailTransport(env, createTransport, port);
+      return await transport.sendMail(mailOptions);
+    } catch (err) {
+      lastError = err;
+      const isTimeoutOrConnError = /timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ESOCKETTIMEDOUT|greeting|closed|network/i.test(err.message || '') ||
+        ['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'ESOCKETTIMEDOUT'].includes(err.code);
+
+      if (isTimeoutOrConnError && i < candidatePorts.length - 1) {
+        const nextPort = candidatePorts[i + 1];
+        console.warn(`[Alert] SMTP delivery on port ${port} failed (${err.message}). Attempting automatic failover via port ${nextPort}...`);
+        continue;
+      }
+      break;
+    }
+  }
+
+  // 3. Final HTTPS fallback if Brevo API key was not tried first
+  if (brevoApiKey) {
+    try {
+      console.warn('[Alert] All SMTP ports timed out. Attempting emergency fallback via Brevo REST API (HTTPS port 443)...');
+      return await sendViaBrevoApi(mailOptions, brevoApiKey, env);
+    } catch (apiErr) {
+      console.error(`[Alert] Emergency Brevo API fallback also failed: ${apiErr.message}`);
+    }
+  }
+
+  console.error(`[Alert] SMTP delivery failed across candidate ports [${candidatePorts.join(', ')}]:`, lastError?.message);
+  throw lastError;
 }
 
 export async function verifySmtpConnection({ env = process.env, createTransport = nodemailer.createTransport } = {}) {
   if (!isAlertConfigured(env)) {
     throw new Error(`Email delivery requires ${SMTP_NAMES.join(', ')}.`);
   }
+
+  const brevoApiKey = env.BREVO_API_KEY || (typeof env.SMTP_PASS === 'string' && env.SMTP_PASS.startsWith('xkeysib-') ? env.SMTP_PASS : null);
+  if (brevoApiKey || env.RESEND_API_KEY) {
+    return true;
+  }
+
   const primaryPort = Number(env.SMTP_PORT || 587);
-  const transport = createMailTransport(env, createTransport, primaryPort);
-  if (typeof transport.verify === 'function') {
+  const candidatePorts = [primaryPort, primaryPort === 465 ? 587 : 465, 2525].filter((p, idx, arr) => arr.indexOf(p) === idx);
+
+  let lastError = null;
+  for (let i = 0; i < candidatePorts.length; i++) {
+    const port = candidatePorts[i];
     try {
-      return await transport.verify();
-    } catch (err) {
-      const isTimeout = /timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ESOCKETTIMEDOUT|greeting/i.test(err.message || '') ||
-        ['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'ESOCKETTIMEDOUT'].includes(err.code);
-      if (isTimeout) {
-        const alternatePort = primaryPort === 465 ? 587 : 465;
-        console.warn(`[Alert] SMTP verification on port ${primaryPort} failed (${err.message}). Retrying via port ${alternatePort}...`);
-        const fallbackTransport = createMailTransport(env, createTransport, alternatePort);
-        return await fallbackTransport.verify();
+      const transport = createMailTransport(env, createTransport, port);
+      if (typeof transport.verify === 'function') {
+        return await transport.verify();
       }
-      throw err;
+      return true;
+    } catch (err) {
+      lastError = err;
+      const isTimeout = /timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ESOCKETTIMEDOUT|greeting|closed|network/i.test(err.message || '') ||
+        ['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'ESOCKETTIMEDOUT'].includes(err.code);
+
+      if (isTimeout && i < candidatePorts.length - 1) {
+        const nextPort = candidatePorts[i + 1];
+        console.warn(`[Alert] SMTP verification on port ${port} failed (${err.message}). Retrying via port ${nextPort}...`);
+        continue;
+      }
+      break;
     }
   }
-  return true;
+
+  throw lastError;
 }
 
 export function parseDiffSummary(summary, topic = { name: 'Tracked Topic' }, sourceUrls = []) {

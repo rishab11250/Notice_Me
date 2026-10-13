@@ -61,13 +61,14 @@ async function run() {
 
     if (err.message?.includes('timeout') || err.code === 'ETIMEDOUT') {
       console.log('\n🔍 Troubleshooting "Connection timeout":');
-      console.log('1. On cloud hosts (e.g. Render), outbound port 587 can be blocked or throttled.');
-      console.log('   👉 Try switching to port 465 (SSL): set SMTP_PORT=465 in your environment variables.');
+      console.log('1. On cloud hosts (e.g. Render free tier), outbound ports 25, 465, and 587 are blocked to prevent spam.');
+      console.log('   👉 For Brevo, switch to unblocked port 2525: set SMTP_PORT=2525 in Render environment variables.');
+      console.log('   👉 Or use Brevo REST API over HTTPS (port 443): set BREVO_API_KEY=your_key in Render.');
       console.log('2. If using Gmail (smtp.gmail.com):');
       console.log('   👉 Make sure you generated a 16-character App Password (not your normal Gmail password).');
       console.log('      Go to: https://myaccount.google.com/apppasswords');
       console.log('3. If dual-stack IPv6 is causing packet drops on your server:');
-      console.log('   👉 The Notice Me backend now automatically defaults to IPv4 (family: 4).');
+      console.log('   👉 The Notice Me backend automatically defaults to IPv4 (family: 4).');
     } else if (err.message?.includes('535') || err.message?.includes('Username and Password not accepted')) {
       console.log('\n🔍 Troubleshooting Authentication Failure:');
       console.log('1. For Gmail, your standard account password will NOT work if 2FA is enabled.');
